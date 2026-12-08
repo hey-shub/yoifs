@@ -11,9 +11,28 @@ interface FileSystemResult<T> {
 // File table: filename -> where its bytes live on disk, plus a CRC32 of the contents
 type Table = Record<string, { offset: number; length: number; checksum: string; }>;
 
-// Disk layout: [u32 table length][table JSON] in the first META_SIZE bytes,
-// file contents appended after that.
+// Disk layout: the first META_SIZE bytes hold TABLE_COPIES slots, each with
+// [u32 table length][table JSON]. File contents are appended after that,
+// each file stored DATA_COPIES times back to back.
+// Reads take a byte-by-byte majority vote across the copies.
 const META_SIZE = 64 * 1024;
+const TABLE_COPIES = 5;
+const TABLE_SLOT = Math.floor(META_SIZE / TABLE_COPIES);
+const DATA_COPIES = 3;
+
+// For each byte position, pick the value that most copies agree on.
+function vote(copies: Buffer[]): Buffer {
+  const out = Buffer.from(copies[0]);
+  for (let i = 0; i < out.length; i++) {
+    let bestCount = 0;
+    for (const a of copies) {
+      let count = 0;
+      for (const b of copies) if (a[i] === b[i]) count++;
+      if (count > bestCount) { bestCount = count; out[i] = a[i]; }
+    }
+  }
+  return out;
+}
 
 /**
  * Fault-Tolerant File System Implementation
@@ -35,8 +54,10 @@ export class FileSystem {
   async writeFile(filename: string, content: Buffer): Promise<FileSystemResult<void>> {
     try {
       const table = await this.loadTable();
-      const offset = Math.max(META_SIZE, ...Object.values(table).map(e => e.offset + e.length));
-      await this.disk.write(offset, content);
+      const offset = Math.max(META_SIZE, ...Object.values(table).map(e => e.offset + e.length * DATA_COPIES));
+      for (let i = 0; i < DATA_COPIES; i++) {
+        await this.disk.write(offset + i * content.length, content);
+      }
       table[filename] = { offset, length: content.length, checksum: this.calculateChecksum(content) };
       await this.saveTable(table);
       return { success: true };
@@ -51,11 +72,15 @@ export class FileSystem {
       if (!entry) {
         return { success: false, error: `File not found: ${filename}` };
       }
-      const data = await this.disk.read(entry.offset, entry.length);
+      const copies = [];
+      for (let i = 0; i < DATA_COPIES; i++) {
+        copies.push(await this.disk.read(entry.offset + i * entry.length, entry.length));
+      }
+      const data = vote(copies);
       if (this.calculateChecksum(data) !== entry.checksum) {
         return { success: false, error: `Corruption detected: ${filename}` };
       }
-      return { success: true, data: Buffer.from(data) };
+      return { success: true, data };
     } catch (error) {
       return { success: false, error: `Read error: ${error}` };
     }
@@ -83,17 +108,24 @@ export class FileSystem {
   // Table is read from disk every time, so a remounted instance sees the same files.
   // A blank (all-zero) disk has length 0, i.e. no files.
   private async loadTable(): Promise<Table> {
-    const length = (await this.disk.read(0, 4)).readUInt32LE(0);
+    const slots = [];
+    for (let i = 0; i < TABLE_COPIES; i++) {
+      slots.push(await this.disk.read(i * TABLE_SLOT, TABLE_SLOT));
+    }
+    // Vote on the length first, then only on the bytes the table actually uses.
+    const length = vote(slots.map(s => s.subarray(0, 4))).readUInt32LE(0);
     if (length === 0) return {};
-    return JSON.parse((await this.disk.read(4, length)).toString());
+    return JSON.parse(vote(slots.map(s => s.subarray(4, 4 + length))).toString());
   }
 
   private async saveTable(table: Table): Promise<void> {
     const json = Buffer.from(JSON.stringify(table));
-    if (4 + json.length > META_SIZE) throw new Error('File table full');
+    if (4 + json.length > TABLE_SLOT) throw new Error('File table full');
     const header = Buffer.alloc(4);
     header.writeUInt32LE(json.length);
-    await this.disk.write(0, Buffer.concat([header, json]));
+    for (let i = 0; i < TABLE_COPIES; i++) {
+      await this.disk.write(i * TABLE_SLOT, Buffer.concat([header, json]));
+    }
   }
 
   // helper function to calculate a CRC32 checksum, feel free to use this or implement your own
