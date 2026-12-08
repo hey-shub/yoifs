@@ -8,8 +8,8 @@ interface FileSystemResult<T> {
   error?: string;
 }
 
-// File table: filename -> where its bytes live on disk
-type Table = Record<string, { offset: number; length: number; }>;
+// File table: filename -> where its bytes live on disk, plus a CRC32 of the contents
+type Table = Record<string, { offset: number; length: number; checksum: string; }>;
 
 // Disk layout: [u32 table length][table JSON] in the first META_SIZE bytes,
 // file contents appended after that.
@@ -37,7 +37,7 @@ export class FileSystem {
       const table = await this.loadTable();
       const offset = Math.max(META_SIZE, ...Object.values(table).map(e => e.offset + e.length));
       await this.disk.write(offset, content);
-      table[filename] = { offset, length: content.length };
+      table[filename] = { offset, length: content.length, checksum: this.calculateChecksum(content) };
       await this.saveTable(table);
       return { success: true };
     } catch (error) {
@@ -52,6 +52,9 @@ export class FileSystem {
         return { success: false, error: `File not found: ${filename}` };
       }
       const data = await this.disk.read(entry.offset, entry.length);
+      if (this.calculateChecksum(data) !== entry.checksum) {
+        return { success: false, error: `Corruption detected: ${filename}` };
+      }
       return { success: true, data: Buffer.from(data) };
     } catch (error) {
       return { success: false, error: `Read error: ${error}` };
