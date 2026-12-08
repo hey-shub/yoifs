@@ -8,14 +8,21 @@ interface FileSystemResult<T> {
   error?: string;
 }
 
+// File table: filename -> where its bytes live on disk
+type Table = Record<string, { offset: number; length: number; }>;
+
+// Disk layout: [u32 table length][table JSON] in the first META_SIZE bytes,
+// file contents appended after that.
+const META_SIZE = 64 * 1024;
+
 /**
  * Fault-Tolerant File System Implementation
- * 
+ *
  * LEVELS TO IMPLEMENT:
  * 1. Basic file system operations (write, read, list) without fault tolerance
  * 2. Add corruption detection during file reads using checksums
- * 3. Optimize for fault tolerance - your solution will be tested against 
- *    increasing corruption rates to find the breaking point. 
+ * 3. Optimize for fault tolerance - your solution will be tested against
+ *    increasing corruption rates to find the breaking point.
  */
 
 export class FileSystem {
@@ -25,62 +32,35 @@ export class FileSystem {
     this.disk = disk;
   }
 
-  /**
-   * Write a file to the disk
-   * 
-   * TODO: Implement basic file storage
-   * - Design a simple file system layout (you can use any format you prefer)
-   * - Store file metadata (name, size, location)
-   * - Handle disk space allocation
-   * - Return appropriate success/error results
-   */
   async writeFile(filename: string, content: Buffer): Promise<FileSystemResult<void>> {
     try {
-      // TODO: Implement file writing
-      // Hints:
-      // - You might want to store a file allocation table (FAT) or similar metadata
-      // - Consider how you'll handle multiple files and avoid collisions
-      // - Think about how to store variable-length file names and content
-
-      return { success: false, error: 'Not implemented' };
+      const table = await this.loadTable();
+      const offset = Math.max(META_SIZE, ...Object.values(table).map(e => e.offset + e.length));
+      await this.disk.write(offset, content);
+      table[filename] = { offset, length: content.length };
+      await this.saveTable(table);
+      return { success: true };
     } catch (error) {
       return { success: false, error: `Write error: ${error}` };
     }
   }
 
-  /**
-   * Read a file from the disk
-   * 
-   * TODO: Implement file reading
-   * - Look up file metadata to find where the file is stored
-   * - Read the file content from disk
-   * - Handle file not found errors
-   */
   async readFile(filename: string): Promise<FileSystemResult<Buffer>> {
     try {
-      // TODO: Implement file reading
-      // Hints:
-      // - First check if the file exists in your metadata
-      // - Read the content from the appropriate disk location
-      // - Return the file data as a Buffer
-
-      return { success: false, error: 'Not implemented' };
+      const entry = (await this.loadTable())[filename];
+      if (!entry) {
+        return { success: false, error: `File not found: ${filename}` };
+      }
+      const data = await this.disk.read(entry.offset, entry.length);
+      return { success: true, data: Buffer.from(data) };
     } catch (error) {
       return { success: false, error: `Read error: ${error}` };
     }
   }
 
-  /**
-   * List all files in the file system
-   * 
-   * TODO: Return a list of all stored file names
-   */
   async listFiles(): Promise<FileSystemResult<string[]>> {
     try {
-      // TODO: Implement file listing
-      // Hint: Extract file names from your metadata structure
-
-      return { success: false, error: 'Not implemented' };
+      return { success: true, data: Object.keys(await this.loadTable()) };
     } catch (error) {
       return { success: false, error: `List error: ${error}` };
     }
@@ -95,6 +75,22 @@ export class FileSystem {
     // Check all files for corruption and return statistics
 
     return { success: false, error: 'Health check not implemented' };
+  }
+
+  // Table is read from disk every time, so a remounted instance sees the same files.
+  // A blank (all-zero) disk has length 0, i.e. no files.
+  private async loadTable(): Promise<Table> {
+    const length = (await this.disk.read(0, 4)).readUInt32LE(0);
+    if (length === 0) return {};
+    return JSON.parse((await this.disk.read(4, length)).toString());
+  }
+
+  private async saveTable(table: Table): Promise<void> {
+    const json = Buffer.from(JSON.stringify(table));
+    if (4 + json.length > META_SIZE) throw new Error('File table full');
+    const header = Buffer.alloc(4);
+    header.writeUInt32LE(json.length);
+    await this.disk.write(0, Buffer.concat([header, json]));
   }
 
   // helper function to calculate a CRC32 checksum, feel free to use this or implement your own
